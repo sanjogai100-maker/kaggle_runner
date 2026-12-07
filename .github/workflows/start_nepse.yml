@@ -1,0 +1,60 @@
+name: Start NEPSE Kaggle Runner
+
+on:
+  schedule:
+    # 03:15 UTC = 09:00 AM NPT (Monday–Friday)
+    - cron: '15 3 * * 1-5'
+    # 04:00 UTC = 09:45 AM NPT backup (skipped automatically if 09:00 already started)
+    - cron: '0 4 * * 1-5'
+  workflow_dispatch:
+
+jobs:
+  trigger:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install Kaggle CLI
+        run: pip install -q -U kaggle
+
+      - name: Push & Start Kaggle Background Script
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          mkdir -p ~/.kaggle /tmp/nepse_trigger
+          printf '%s' "$KAGGLE_API_TOKEN" > ~/.kaggle/access_token
+          chmod 600 ~/.kaggle/access_token
+
+          STATUS=$(kaggle kernels status kagglernew/nepse-new-runner-live 2>&1 || true)
+          echo "$STATUS"
+          if echo "$STATUS" | grep -qiE "running|queued"; then
+            echo "Already active on Kaggle — skipping duplicate push."
+            exit 0
+          fi
+
+          cat << 'EOF' > /tmp/nepse_trigger/run.py
+          import glob, subprocess, sys
+          hits = sorted(glob.glob("/kaggle/input/**/run_nepse.py", recursive=True))
+          assert hits, "run_nepse.py not found in /kaggle/input"
+          raise SystemExit(subprocess.run([sys.executable, "-u", hits[0], "--ui-hours", "4"]).returncode)
+          EOF
+
+          cat << 'EOF' > /tmp/nepse_trigger/kernel-metadata.json
+          {
+            "id": "kagglernew/nepse-new-runner-live",
+            "title": "nepse-new-runner-live",
+            "code_file": "run.py",
+            "language": "python",
+            "kernel_type": "script",
+            "is_private": "true",
+            "enable_gpu": "false",
+            "enable_tpu": "false",
+            "enable_internet": "true",
+            "dataset_sources": ["kagglernew/nepse-new-runner"],
+            "competition_sources": [],
+            "kernel_sources": [],
+            "model_sources": []
+          }
+          EOF
+
+          kaggle kernels push -p /tmp/nepse_trigger
+          sleep 15
+          kaggle kernels status kagglernew/nepse-new-runner-live
