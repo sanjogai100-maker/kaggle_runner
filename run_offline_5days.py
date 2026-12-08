@@ -391,17 +391,27 @@ def main() -> int:
     # 2. Start Main Web UI in pure YEARLY offline mode (NO TMS, NO RELAY)
     ui_env = os.environ.copy()
     ui_env["PYTHONPATH"] = f"{APP_DIR / 'ui'}{os.pathsep}{APP_DIR / 'analysis_v3'}{os.pathsep}{APP_DIR}"
+    day_an_paths = [
+        APP_DIR / "truth" / "analysis" / f"day_{d}.sqlite"
+        for d in dates
+        if (APP_DIR / "truth" / "analysis" / f"day_{d}.sqlite").is_file()
+    ]
     ui_cmd = [
         sys.executable, "-u", str(APP_DIR / "ui" / "clone_server.py"),
         "--host", "0.0.0.0",
         "--port", str(args.ui_port),
-        "--yearly-analysis", str(yearly_an),
+    ]
+    if yearly_an.is_file():
+        ui_cmd.extend(["--yearly-analysis", str(yearly_an)])
+    for ap in day_an_paths:
+        ui_cmd.extend(["--yearly-analysis", str(ap)])
+    ui_cmd.extend([
         "--yearly-floorsheet", str(yearly_fs),
         "--yearly-ws-dir", str(yearly_ws),
         "--ws-today-authority", "YEARLY",
         "--no-relay",
         "--business-date", latest_date,
-    ]
+    ])
     _log(f"Starting Main Web UI on 0.0.0.0:{args.ui_port} (offline YEARLY mode, latest={latest_date})...")
     ui_proc = subprocess.Popen(ui_cmd, cwd=str(APP_DIR / "ui"), env=ui_env)
     procs.append(ui_proc)
