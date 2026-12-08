@@ -67,33 +67,43 @@ def _ensure_cloudflared() -> str:
     return str(target)
 
 
-def _start_tunnel(cloudflared_bin: str, local_url: str, label: str) -> tuple[subprocess.Popen, str]:
+def _start_tunnel(cloudflared_bin: str, local_url: str, label: str, retries: int = 3) -> tuple[subprocess.Popen, str]:
     log_path = WORK_ROOT / f"cloudflared_{label}.log"
-    log_file = open(log_path, "w", encoding="utf-8")
-    proc = subprocess.Popen(
-        [cloudflared_bin, "tunnel", "--no-autoupdate", "--url", local_url],
-        stdout=log_file,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
     pattern = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
-    deadline = time.monotonic() + 45.0
-    url = ""
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            break
-        try:
-            text = log_path.read_text(encoding="utf-8", errors="ignore")
-            m = pattern.search(text)
-            if m:
-                url = m.group(0)
+    last_tail = ""
+    for attempt in range(1, retries + 1):
+        log_file = open(log_path, "w", encoding="utf-8")
+        proc = subprocess.Popen(
+            [cloudflared_bin, "tunnel", "--no-autoupdate", "--url", local_url],
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        deadline = time.monotonic() + 90.0
+        url = ""
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
                 break
+            try:
+                text = log_path.read_text(encoding="utf-8", errors="ignore")
+                m = pattern.search(text)
+                if m:
+                    url = m.group(0)
+                    break
+            except Exception:
+                pass
+            time.sleep(0.5)
+        if url:
+            return proc, url
+        try:
+            last_tail = log_path.read_text(encoding="utf-8", errors="ignore")[-400:]
         except Exception:
-            pass
-        time.sleep(0.5)
-    if not url:
-        raise RuntimeError(f"Timed out waiting for Cloudflare tunnel ({label}) on {local_url}")
-    return proc, url
+            last_tail = ""
+        if proc.poll() is None:
+            proc.terminate()
+        _log(f"Cloudflare tunnel ({label}) attempt {attempt}/{retries} timed out; retrying in 3s...")
+        time.sleep(3.0)
+    raise RuntimeError(f"Timed out waiting for Cloudflare tunnel ({label}) on {local_url}: {last_tail}")
 
 
 def _rclone_cmd(rclone_conf: Path) -> list[str]:
