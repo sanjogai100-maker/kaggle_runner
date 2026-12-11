@@ -59,7 +59,7 @@ def _start_tunnel(cloudflared_bin: str, local_url: str, label: str, retries: int
     for attempt in range(1, retries + 1):
         log_file = open(log_path, "w", encoding="utf-8")
         proc = subprocess.Popen(
-            [cloudflared_bin, "tunnel", "--no-autoupdate", "--url", local_url],
+            [cloudflared_bin, "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", local_url],
             stdout=log_file, stderr=subprocess.STDOUT, text=True,
         )
         deadline = time.monotonic() + 90.0
@@ -182,7 +182,6 @@ def _download_one_day(rclone_conf: Path, bdate: str) -> str | None:
 def _download_valid_days_parallel(rclone_conf: Path, target_days: int, max_scan: int = 40) -> list[str]:
     candidates = _list_available_dates(rclone_conf)[:max_scan]
     valid: list[str] = []
-    # Process in parallel batches of 8, newest first
     for i in range(0, len(candidates), 8):
         if len(valid) >= target_days:
             break
@@ -238,7 +237,6 @@ def _consolidate_dates(dates: list[str]) -> None:
             [sys.executable, "-m", "transfer_database.transfer", "--only", "floorsheet", "--only", "index_analysis", "--date", bdate],
             cwd=str(truth_runner), env=env, check=False,
         )
-        # Free raw floorsheet + index copies; keep truth/analysis/day_*.sqlite
         for cat in ("floorsheet", "index_analysis"):
             (APP_DIR / "truth" / cat / f"day_{bdate}.sqlite").unlink(missing_ok=True)
 
