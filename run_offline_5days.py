@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -52,7 +53,19 @@ def _ensure_cloudflared() -> str:
     return str(target)
 
 
-def _start_tunnel(cloudflared_bin: str, local_url: str, label: str, retries: int = 3) -> tuple[subprocess.Popen, str]:
+def _wait_local_port(port: int, timeout: float = 45.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if s.connect_ex(("127.0.0.1", port)) == 0:
+                return
+        time.sleep(0.5)
+    raise RuntimeError(f"Local server on port {port} did not start in time")
+
+
+def _start_tunnel(cloudflared_bin: str, local_url: str, label: str, retries: int = 4) -> tuple[subprocess.Popen, str]:
+    port = int(local_url.rsplit(":", 1)[-1])
+    _wait_local_port(port)
     log_path = WORK_ROOT / f"cloudflared_{label}.log"
     pattern = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
     last_tail = ""
@@ -75,15 +88,24 @@ def _start_tunnel(cloudflared_bin: str, local_url: str, label: str, retries: int
             except Exception:
                 pass
             time.sleep(0.5)
-        if url:
-            return proc, url
+        if url and proc.poll() is None:
+            for _ in range(12):
+                if proc.poll() is not None:
+                    break
+                try:
+                    urllib.request.urlopen(url, timeout=5)
+                    return proc, url
+                except Exception:
+                    time.sleep(1.5)
+            if proc.poll() is None:
+                return proc, url
         try:
             last_tail = log_path.read_text(encoding="utf-8", errors="ignore")[-400:]
         except Exception:
             last_tail = ""
         if proc.poll() is None:
             proc.terminate()
-        _log(f"Cloudflare tunnel ({label}) attempt {attempt}/{retries} timed out; retrying...")
+        _log(f"Cloudflare tunnel ({label}) attempt {attempt}/{retries} failed; retrying...")
         time.sleep(3.0)
     raise RuntimeError(f"Timed out waiting for Cloudflare tunnel ({label}): {last_tail}")
 
@@ -258,7 +280,7 @@ def _pin_hot_week_to_ram(dates: list[str], hot_days: int) -> list[str]:
 
 def _warm_hot_days_bg(port: int, hot_dates: list[str]) -> None:
     time.sleep(3.0)
-    for bdate in reversed(hot_dates):
+    for bdate in reversed(hot_dates[-2:]):
         try:
             urllib.request.urlopen(
                 f"http://127.0.0.1:{port}/api/depth-scanner/whole-day?date={bdate}&min_wall=10000",
@@ -345,7 +367,6 @@ def main() -> int:
         mdm_proc = subprocess.Popen([sys.executable, "-u", str(mdm_runner)], cwd=str(WORK_ROOT), env=mdm_env)
         procs.append(mdm_proc)
         threading.Thread(target=_warm_hot_days_bg, args=(args.mdm_port, hot_dates), daemon=True).start()
-        time.sleep(2.0)
         mdm_tunnel, mdm_url = _start_tunnel(cloudflared_bin, f"http://127.0.0.1:{args.mdm_port}", "mdm")
         procs.append(mdm_tunnel)
         print(f"\nMARKET_DEPTH_OFFLINE_URL={mdm_url}", flush=True)
@@ -360,7 +381,6 @@ def main() -> int:
     ui_cmd.extend(["--yearly-floorsheet", str(yearly_fs), "--yearly-ws-dir", str(yearly_ws), "--ws-today-authority", "YEARLY", "--no-relay", "--business-date", latest_date])
     _log(f"Starting Main Web UI on 0.0.0.0:{args.ui_port} (latest={latest_date})...")
     procs.append(subprocess.Popen(ui_cmd, cwd=str(APP_DIR / "ui"), env=ui_env))
-    time.sleep(2.0)
 
     ui_tunnel, ui_url = _start_tunnel(cloudflared_bin, f"http://127.0.0.1:{args.ui_port}", "ui")
     procs.append(ui_tunnel)
