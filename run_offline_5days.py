@@ -423,8 +423,11 @@ def main() -> int:
 
     if args.days < 1 or args.days > 40:
         raise ValueError("--days must be between 1 and 40")
-    if args.ui_hours < 0.005 or args.ui_hours > 5.5:
-        raise ValueError("--ui-hours must be between 0.005 and 5.5")
+    if args.ui_hours < 0.005:
+        raise ValueError("--ui-hours must be at least 0.005")
+    if args.ui_hours > 5.5:
+        _log(f"WARNING: --ui-hours={args.ui_hours} exceeds max 5.5; clamping to 5.5 hours.")
+        args.ui_hours = 5.5
 
     runner_dir = args.runner_dir.resolve()
     rclone_conf = args.rclone_conf.expanduser().resolve()
