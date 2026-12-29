@@ -7,11 +7,6 @@ on:
     # 04:55 UTC = 10:40 AM NPT backup (skipped if 10:30 run is already active)
     - cron: '55 4 * * 1-5'
   workflow_dispatch:
-    inputs:
-      ui_hours:
-        description: 'Hours to keep UI open after Drive upload (default 1)'
-        required: false
-        default: '1'
 
 permissions:
   actions: read
@@ -74,13 +69,13 @@ jobs:
         env:
           NEPSE_RCLONE_CONF_PATH: /tmp/rclone.conf
           RCLONE_CONFIG: /tmp/rclone.conf
-          UI_HOURS: ${{ github.event.inputs.ui_hours || '1' }}
         run: |
           set -o pipefail
+          # --ui-hours 0: close automatically as soon as capture, Drive upload, and rollover finish.
           python3 -u /tmp/live_market_runner/run_nepse.py \
             --runner-dir /tmp/live_market_runner \
             --rclone-conf /tmp/rclone.conf \
-            --ui-hours "$UI_HOURS" 2>&1 \
+            --ui-hours 0 2>&1 \
             | sed -u -E 's|https://[a-zA-Z0-9.-]+\.trycloudflare\.com|https://[REDACTED].trycloudflare.com|g'
 
       - name: Remove rclone config
