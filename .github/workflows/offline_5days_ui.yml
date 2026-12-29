@@ -24,6 +24,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 345
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
@@ -46,12 +49,6 @@ jobs:
           chmod 600 /tmp/rclone.conf
           rclone --config /tmp/rclone.conf lsd gdrive: >/dev/null
 
-      - name: Download runner from Google Drive
-        run: |
-          mkdir -p /tmp/live_market_runner
-          rclone --config /tmp/rclone.conf copy gdrive:Live_market_runner /tmp/live_market_runner --exclude 'latest_offline_urls.txt'
-          ls -lh /tmp/live_market_runner
-
       - name: Run Offline Replay + Market Depth + Dual Tunnels (No TMS)
         env:
           NEPSE_RCLONE_CONF_PATH: /tmp/rclone.conf
@@ -60,8 +57,8 @@ jobs:
           UI_HOURS: ${{ github.event.inputs.ui_hours || '5' }}
         run: |
           set -o pipefail
-          python3 -u /tmp/live_market_runner/run_offline_5days.py \
-            --runner-dir /tmp/live_market_runner \
+          python3 -u run_offline_5days.py \
+            --runner-dir "$GITHUB_WORKSPACE" \
             --rclone-conf /tmp/rclone.conf \
             --days "$DAYS" \
             --ui-hours "$UI_HOURS" 2>&1 \

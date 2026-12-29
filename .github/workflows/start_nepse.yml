@@ -17,6 +17,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Skip if another live run is already active
         id: guard
         env:
@@ -57,13 +60,6 @@ jobs:
           chmod 600 /tmp/rclone.conf
           rclone --config /tmp/rclone.conf lsd gdrive: >/dev/null
 
-      - name: Download runner from Google Drive
-        if: steps.guard.outputs.skip != 'true'
-        run: |
-          mkdir -p /tmp/live_market_runner
-          rclone --config /tmp/rclone.conf copy gdrive:Live_market_runner /tmp/live_market_runner --exclude 'latest_offline_urls.txt'
-          ls -lh /tmp/live_market_runner
-
       - name: Run NEPSE Live Capture + Market Depth Memory + Drive Upload
         if: steps.guard.outputs.skip != 'true'
         env:
@@ -72,8 +68,8 @@ jobs:
         run: |
           set -o pipefail
           # --ui-hours 0: close automatically as soon as capture, Drive upload, and rollover finish.
-          python3 -u /tmp/live_market_runner/run_nepse.py \
-            --runner-dir /tmp/live_market_runner \
+          python3 -u run_nepse.py \
+            --runner-dir "$GITHUB_WORKSPACE" \
             --rclone-conf /tmp/rclone.conf \
             --ui-hours 0 2>&1 \
             | sed -u -E 's|https://[a-zA-Z0-9.-]+\.trycloudflare\.com|https://[REDACTED].trycloudflare.com|g'
