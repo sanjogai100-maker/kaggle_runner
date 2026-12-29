@@ -1,0 +1,105 @@
+name: env-check
+
+on:
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: "Runtime hours (1 to 6)"
+        type: choice
+        default: "2"
+        options:
+          - "1"
+          - "2"
+          - "3"
+          - "4"
+          - "5"
+          - "6"
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Start OpenCode with Cloudflare Tunnel
+        env:
+          OPENCODE_PASSWORD: ${{ secrets.APP_PASSWORD }}
+          MAX_HOURS: ${{ github.event.inputs.hours || '2' }}
+        run: |
+          set -e
+          curl -fsSL https://opencode.ai/v2/install | bash >/dev/null 2>&1
+          export PATH="$HOME/.opencode/bin:$PATH"
+
+          start_opencode() {
+            pkill -f "opencode serve" || true
+            sleep 1
+            nohup opencode serve --hostname 0.0.0.0 --port 4096 >/tmp/oc.log 2>&1 &
+            for i in $(seq 1 20); do
+              sleep 1
+              CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 2 http://127.0.0.1:4096 || true)
+              if [ "$CODE" != "000" ]; then return 0; fi
+            done
+            echo "WARNING: opencode did not respond on :4096 yet (check /tmp/oc.log)"
+            tail -n 20 /tmp/oc.log || true
+          }
+
+          start_cloudflare() {
+            if [ ! -x /tmp/cf ]; then
+              curl -fsSL -o /tmp/cf https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+              chmod +x /tmp/cf
+            fi
+            pkill -f "/tmp/cf tunnel" || true
+            sleep 2
+            local LOG="/tmp/cf_$(date +%s).log"
+            nohup /tmp/cf tunnel --protocol http2 --url http://127.0.0.1:4096 >"$LOG" 2>&1 &
+            URL=""
+            for i in $(seq 1 40); do
+              sleep 2
+              URL=$(grep -aoE 'https://[a-z0-9-]+\.trycloudflare\.com' "$LOG" | head -n1 || true)
+              if [ -n "$URL" ] && grep -aq "Registered tunnel connection" "$LOG"; then
+                echo "Tunnel registered: $URL"
+                HOST="${URL#https://}"
+                for j in $(seq 1 15); do
+                  if command -v dig >/dev/null && dig +short @1.1.1.1 "$HOST" | grep -qE '^[0-9.]+$'; then
+                    echo "DNS confirmed via 1.1.1.1 for $HOST"
+                    break
+                  fi
+                  sleep 2
+                done
+                return 0
+              fi
+            done
+            echo "Last cloudflared log lines:"
+            tail -n 30 "$LOG" || true
+            return 1
+          }
+
+          start_opencode
+
+          URL=""
+          start_cloudflare || true
+
+          echo "========================================"
+          echo "SERVER_URL=$URL"
+          echo "USERNAME=opencode"
+          echo "========================================"
+
+          if [ -z "$URL" ]; then
+            echo "Tunnel failed to print a working URL."
+            exit 1
+          fi
+
+          # Keep alive + auto-restart if opencode or cloudflared drops
+          END_TIME=$(( $(date +%s) + ${MAX_HOURS:-2} * 3600 ))
+          while [ "$(date +%s)" -lt "$END_TIME" ]; do
+            if ! pgrep -f "opencode serve" >/dev/null; then
+              echo "[$(date -u +%H:%M:%S)] opencode stopped — restarting..."
+              start_opencode
+            fi
+            if ! pgrep -f "/tmp/cf tunnel" >/dev/null; then
+              echo "[$(date -u +%H:%M:%S)] cloudflared stopped — restarting..."
+              if start_cloudflare; then
+                echo "NEW_SERVER_URL=$URL"
+              fi
+            fi
+            sleep 15
+          done
