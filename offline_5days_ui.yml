@@ -1,0 +1,41 @@
+name: Run NEPSE Offline 5-Day UI + Market Depth (No TMS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: 'Number of recent trading days to download from Drive'
+        required: false
+        default: '5'
+      ui_hours:
+        description: 'Hours to keep both tunnels open (max 5.5)'
+        required: false
+        default: '5'
+
+jobs:
+  offline-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare paths & install tools
+        run: |
+          sudo mkdir -p /kaggle/input/nepse-new-runner /kaggle/working
+          sudo chmod -R 777 /kaggle
+          sudo apt-get update -qq && sudo apt-get install -y -qq rclone sqlite3 curl
+          pip install -q -U kaggle
+
+      - name: Download nepse-new-runner bundle
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          mkdir -p ~/.kaggle
+          printf '%s' "$KAGGLE_API_TOKEN" > ~/.kaggle/access_token
+          chmod 600 ~/.kaggle/access_token
+          kaggle datasets download -d kagglernew/nepse-new-runner -p /kaggle/input/nepse-new-runner --unzip
+
+      - name: Run Offline 5-Day Replay + Dual Tunnels (No TMS)
+        run: |
+          python3 -u run_offline_5days.py --days "${{ github.event.inputs.days || '5' }}" --ui-hours "${{ github.event.inputs.ui_hours || '5' }}"
