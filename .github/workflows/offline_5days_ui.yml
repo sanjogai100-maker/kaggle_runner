@@ -12,30 +12,61 @@ on:
         required: false
         default: '5'
 
+concurrency:
+  group: nepse-offline-runner
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
 jobs:
   offline-replay:
     runs-on: ubuntu-latest
     timeout-minutes: 345
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
 
-      - name: Prepare paths & install tools
+      - name: Install tools
         run: |
-          sudo mkdir -p /kaggle/input/nepse-new-runner /kaggle/working
-          sudo chmod -R 777 /kaggle
-          sudo apt-get update -qq && sudo apt-get install -y -qq rclone sqlite3 curl
-          pip install -q -U kaggle
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rclone sqlite3 curl
 
-      - name: Download nepse-new-runner bundle
+      - name: Configure rclone from GitHub Secret
         env:
-          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
         run: |
-          mkdir -p ~/.kaggle
-          printf '%s' "$KAGGLE_API_TOKEN" > ~/.kaggle/access_token
-          chmod 600 ~/.kaggle/access_token
-          kaggle datasets download -d kagglernew/nepse-new-runner -p /kaggle/input/nepse-new-runner --unzip
+          if [ -z "$RCLONE_CONF_B64" ]; then
+            echo "ERROR: Missing GitHub Secret RCLONE_CONF_B64"
+            exit 1
+          fi
+          printf '%s' "$RCLONE_CONF_B64" | base64 -d > /tmp/rclone.conf
+          chmod 600 /tmp/rclone.conf
+          rclone --config /tmp/rclone.conf lsd gdrive: >/dev/null
 
-      - name: Run Offline 5-Day Replay + Dual Tunnels (No TMS)
+      - name: Download runner from Google Drive
         run: |
-          python3 -u run_offline_5days.py --days "${{ github.event.inputs.days || '5' }}" --ui-hours "${{ github.event.inputs.ui_hours || '5' }}"
+          mkdir -p /tmp/live_market_runner
+          rclone --config /tmp/rclone.conf copy gdrive:Live_market_runner /tmp/live_market_runner --exclude 'latest_offline_urls.txt'
+          ls -lh /tmp/live_market_runner
+
+      - name: Run Offline Replay + Market Depth + Dual Tunnels (No TMS)
+        env:
+          NEPSE_RCLONE_CONF_PATH: /tmp/rclone.conf
+          RCLONE_CONFIG: /tmp/rclone.conf
+          DAYS: ${{ github.event.inputs.days || '5' }}
+          UI_HOURS: ${{ github.event.inputs.ui_hours || '5' }}
+        run: |
+          set -o pipefail
+          python3 -u /tmp/live_market_runner/run_offline_5days.py \
+            --runner-dir /tmp/live_market_runner \
+            --rclone-conf /tmp/rclone.conf \
+            --days "$DAYS" \
+            --ui-hours "$UI_HOURS" 2>&1 \
+            | sed -u -E 's|https://[a-zA-Z0-9.-]+\.trycloudflare\.com|https://[REDACTED].trycloudflare.com|g'
+
+      - name: Remove rclone config
+        if: always()
+        run: rm -f /tmp/rclone.conf
