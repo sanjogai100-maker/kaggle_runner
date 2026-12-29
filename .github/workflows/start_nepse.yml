@@ -4,7 +4,7 @@ on:
   schedule:
     # 04:45 UTC = 10:30 AM NPT (Monday–Friday)
     - cron: '45 4 * * 1-5'
-    # 04:55 UTC = 10:40 AM NPT backup (auto-skipped if 10:30 is already running)
+    # 04:55 UTC = 10:40 AM NPT backup (skipped if 10:30 run is already active)
     - cron: '55 4 * * 1-5'
   workflow_dispatch:
     inputs:
@@ -13,11 +13,8 @@ on:
         required: false
         default: '1'
 
-concurrency:
-  group: nepse-live-runner
-  cancel-in-progress: false
-
 permissions:
+  actions: read
   contents: read
 
 jobs:
@@ -25,17 +22,35 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
+      - name: Skip if another live run is already active
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          active=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow start_nepse.yml --limit 30 \
+            --json databaseId,status \
+            --jq "[.[] | select(.databaseId != $GITHUB_RUN_ID and (.status == \"in_progress\" or .status == \"queued\"))] | length")
+          if [ "$active" -gt 0 ]; then
+            echo "Another live run is already active; skipping this trigger."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Setup Python
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
       - name: Install tools
+        if: steps.guard.outputs.skip != 'true'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq rclone sqlite3 curl
 
       - name: Configure rclone from GitHub Secret
+        if: steps.guard.outputs.skip != 'true'
         env:
           RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
         run: |
@@ -48,12 +63,14 @@ jobs:
           rclone --config /tmp/rclone.conf lsd gdrive: >/dev/null
 
       - name: Download runner from Google Drive
+        if: steps.guard.outputs.skip != 'true'
         run: |
           mkdir -p /tmp/live_market_runner
           rclone --config /tmp/rclone.conf copy gdrive:Live_market_runner /tmp/live_market_runner --exclude 'latest_offline_urls.txt'
           ls -lh /tmp/live_market_runner
 
       - name: Run NEPSE Live Capture + Market Depth Memory + Drive Upload
+        if: steps.guard.outputs.skip != 'true'
         env:
           NEPSE_RCLONE_CONF_PATH: /tmp/rclone.conf
           RCLONE_CONFIG: /tmp/rclone.conf
