@@ -65,7 +65,7 @@ jobs:
           chmod 600 /tmp/rclone.conf
           rclone --config /tmp/rclone.conf lsd gdrive: >/dev/null
 
-      - name: Start Ayush app (NEPSE Insights) + tunnel (Cloudflare first, localhost.run fallback)
+      - name: Start Ayush app (NEPSE Insights) + tunnel (Cloudflare first, Serveo, localhost.run fallback)
         if: steps.guard.outputs.skip != 'true'
         run: |
           set -euo pipefail
@@ -219,6 +219,35 @@ jobs:
             return 1
           }
 
+          try_serveo() {
+            local attempt="$1" log_file="$AYUSH_ROOT/serveo_tunnel.log" url=""
+            ssh -tt -o ConnectTimeout=15 \
+                -o StrictHostKeyChecking=no \
+                -o UserKnownHostsFile=/dev/null \
+                -o ServerAliveInterval=30 \
+                -o ServerAliveCountMax=3 \
+                -o ExitOnForwardFailure=yes \
+                -R "80:127.0.0.1:$PORT" serveo.net \
+                > "$log_file" 2>&1 < /dev/null &
+            TUNNEL_PID=$!
+            for i in $(seq 1 45); do
+              url=$(grep -aoE 'https://[a-zA-Z0-9-]+\.serveousercontent\.com' "$log_file" | head -n 1 || true)
+              [ -n "$url" ] && break
+              kill -0 "$TUNNEL_PID" 2>/dev/null || break
+              sleep 1
+            done
+            if [ -n "$url" ] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
+              if verify_url "$url"; then
+                TUNNEL_URL="$url"
+                TUNNEL_PROVIDER="serveo"
+                return 0
+              fi
+            fi
+            log "Serveo attempt $attempt/3 failed"
+            stop_tunnel
+            return 1
+          }
+
           try_localhost_run() {
             local attempt="$1" log_file="$AYUSH_ROOT/ssh_tunnel.log" url=""
             ssh -o StrictHostKeyChecking=no \
@@ -264,7 +293,14 @@ jobs:
               sleep 2
             done
             if [ -z "$TUNNEL_URL" ]; then
-              log "Cloudflare failed after 3 attempts; falling back to localhost.run"
+              log "Cloudflare failed after 3 attempts; trying Serveo"
+              for attempt in 1 2 3; do
+                try_serveo "$attempt" && break
+                sleep 2
+              done
+            fi
+            if [ -z "$TUNNEL_URL" ]; then
+              log "Serveo failed after 3 attempts; falling back to localhost.run"
               for attempt in 1 2 3 4; do
                 try_localhost_run "$attempt" && break
                 sleep 2
@@ -298,7 +334,7 @@ jobs:
             sleep 1
           done
           if [ -z "$AYUSH_URL" ] || ! curl -fsS -m 15 "$AYUSH_URL/healthz" >/dev/null 2>&1; then
-            echo "ERROR: Ayush tunnel failed (Cloudflare 3 retries + localhost.run fallback)"
+            echo "ERROR: Ayush tunnel failed (Cloudflare 3 retries + Serveo + localhost.run fallback)"
             tail -n 60 "$AYUSH_ROOT/watch.log"
             exit 1
           fi
