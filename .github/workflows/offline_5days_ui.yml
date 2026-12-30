@@ -49,7 +49,7 @@ jobs:
           chmod 600 /tmp/rclone.conf
           rclone --config /tmp/rclone.conf lsd gdrive: >/dev/null
 
-      - name: Start Ayush app (NEPSE Insights) + Cloudflare tunnel
+      - name: Start Ayush app (NEPSE Insights) + localhost.run tunnel
         run: |
           set -euo pipefail
           AYUSH_ROOT=/tmp/ayush_app
@@ -97,40 +97,92 @@ jobs:
             exit 1
           fi
 
-          if [ ! -x /tmp/cloudflared ]; then
-            curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
-            chmod +x /tmp/cloudflared
-          fi
           AYUSH_URL=""
+          SSH_PID=""
           for attempt in 1 2 3 4; do
-            /tmp/cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8790 > "$AYUSH_ROOT/cloudflared.log" 2>&1 &
-            CF_PID=$!
+            ssh -o StrictHostKeyChecking=no \
+                -o UserKnownHostsFile=/dev/null \
+                -o ServerAliveInterval=30 \
+                -o ServerAliveCountMax=6 \
+                -o ExitOnForwardFailure=yes \
+                -o BatchMode=yes \
+                -T \
+                -R 80:127.0.0.1:8790 nokey@localhost.run \
+                > "$AYUSH_ROOT/tunnel.log" 2>&1 &
+            SSH_PID=$!
+            CANDIDATE=""
             for i in $(seq 1 90); do
-              AYUSH_URL=$(grep -aoE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$AYUSH_ROOT/cloudflared.log" | head -n 1 || true)
-              [ -n "$AYUSH_URL" ] && break
-              kill -0 "$CF_PID" 2>/dev/null || break
+              CANDIDATE=$(grep -aoE 'https://[a-zA-Z0-9-]+\.([a-zA-Z0-9-]+\.)*(lhr\.life|localhost\.run)' "$AYUSH_ROOT/tunnel.log" \
+                | grep -vE 'https://(admin|www|docs)\.' | head -n 1 || true)
+              [ -n "$CANDIDATE" ] && break
+              kill -0 "$SSH_PID" 2>/dev/null || break
               sleep 1
             done
-            if [ -n "$AYUSH_URL" ]; then
-              for i in $(seq 1 12); do
-                if curl -fsS -m 10 "$AYUSH_URL/healthz" >/dev/null 2>&1; then
+            if [ -n "$CANDIDATE" ]; then
+              for i in $(seq 1 15); do
+                if curl -fsS -m 15 "$CANDIDATE/healthz" >/dev/null 2>&1; then
+                  AYUSH_URL="$CANDIDATE"
                   break
                 fi
-                sleep 1
+                kill -0 "$SSH_PID" 2>/dev/null || break
+                sleep 2
               done
+            fi
+            if [ -n "$AYUSH_URL" ]; then
               break
             fi
-            kill "$CF_PID" 2>/dev/null || true
+            kill "$SSH_PID" 2>/dev/null || true
             sleep 3
           done
           if [ -z "$AYUSH_URL" ]; then
-            echo "ERROR: Ayush Cloudflare tunnel failed"
-            tail -n 40 "$AYUSH_ROOT/cloudflared.log"
+            echo "ERROR: Ayush localhost.run SSH tunnel failed"
+            tail -n 40 "$AYUSH_ROOT/tunnel.log"
             exit 1
           fi
           echo "$AYUSH_URL" > "$AYUSH_ROOT/ayush_url.txt"
           rclone --config /tmp/rclone.conf copyto "$AYUSH_ROOT/ayush_url.txt" gdrive:Nepse_truth/ayush_offline_url.txt
-          echo "Ayush app offline link uploaded to gdrive:Nepse_truth/ayush_offline_url.txt"
+
+          # Auto-reconnect if the free SSH tunnel drops during the run.
+          cat > "$AYUSH_ROOT/watch_tunnel.sh" <<'EOS'
+          #!/usr/bin/env bash
+          SSH_PID="$1"
+          REMOTE_FILE="$2"
+          URL_FILE="/tmp/ayush_app/ayush_url.txt"
+          LOG_FILE="/tmp/ayush_app/tunnel.log"
+          while true; do
+            sleep 30
+            if kill -0 "$SSH_PID" 2>/dev/null; then
+              continue
+            fi
+            echo "Ayush SSH tunnel dropped; reconnecting..."
+            ssh -o StrictHostKeyChecking=no \
+                -o UserKnownHostsFile=/dev/null \
+                -o ServerAliveInterval=30 \
+                -o ServerAliveCountMax=6 \
+                -o ExitOnForwardFailure=yes \
+                -o BatchMode=yes \
+                -T \
+                -R 80:127.0.0.1:8790 nokey@localhost.run \
+                > "$LOG_FILE" 2>&1 &
+            SSH_PID=$!
+            NEW_URL=""
+            for i in $(seq 1 90); do
+              NEW_URL=$(grep -aoE 'https://[a-zA-Z0-9-]+\.([a-zA-Z0-9-]+\.)*(lhr\.life|localhost\.run)' "$LOG_FILE" \
+                | grep -vE 'https://(admin|www|docs)\.' | head -n 1 || true)
+              [ -n "$NEW_URL" ] && break
+              kill -0 "$SSH_PID" 2>/dev/null || break
+              sleep 1
+            done
+            if [ -n "$NEW_URL" ]; then
+              echo "$NEW_URL" > "$URL_FILE"
+              rclone --config /tmp/rclone.conf copyto "$URL_FILE" "$REMOTE_FILE" || true
+              echo "Ayush SSH tunnel reconnected: $NEW_URL"
+            fi
+          done
+          EOS
+          chmod +x "$AYUSH_ROOT/watch_tunnel.sh"
+          nohup "$AYUSH_ROOT/watch_tunnel.sh" "$SSH_PID" "gdrive:Nepse_truth/ayush_offline_url.txt" > "$AYUSH_ROOT/watch.log" 2>&1 &
+          echo "Ayush offline link uploaded to gdrive:Nepse_truth/ayush_offline_url.txt"
 
       - name: Run Offline Replay + Market Depth + Dual Tunnels (No TMS)
         env:
@@ -139,13 +191,21 @@ jobs:
           DAYS: ${{ github.event.inputs.days || '5' }}
           UI_HOURS: ${{ github.event.inputs.ui_hours || '5' }}
         run: |
+          set -euo pipefail
+          RUNNER_DIR=/tmp/nepse_runner
+          rm -rf "$RUNNER_DIR"
+          mkdir -p "$RUNNER_DIR"
+          echo "Downloading offline runner + bundles from gdrive:Live_market_runner..."
+          rclone --config /tmp/rclone.conf copyto gdrive:Live_market_runner/run_offline_5days.py "$RUNNER_DIR/run_offline_5days.py"
+          rclone --config /tmp/rclone.conf copyto gdrive:Live_market_runner/app_v3.pkg "$RUNNER_DIR/app_v3.pkg"
+          rclone --config /tmp/rclone.conf copyto gdrive:Live_market_runner/market_depth_live.pkg "$RUNNER_DIR/market_depth_live.pkg"
           set -o pipefail
-          python3 -u run_offline_5days.py \
-            --runner-dir "$GITHUB_WORKSPACE" \
+          python3 -u "$RUNNER_DIR/run_offline_5days.py" \
+            --runner-dir "$RUNNER_DIR" \
             --rclone-conf /tmp/rclone.conf \
             --days "$DAYS" \
             --ui-hours "$UI_HOURS" 2>&1 \
-            | sed -u -E 's|https://[a-zA-Z0-9.-]+\.trycloudflare\.com|https://[REDACTED].trycloudflare.com|g'
+            | sed -u -E 's|https://[a-zA-Z0-9.-]+\.(trycloudflare\.com|lhr\.life|localhost\.run)|https://[REDACTED]|g'
 
       - name: Remove rclone config
         if: always()
