@@ -7,6 +7,20 @@ on:
     # 04:55 UTC = 10:40 AM NPT backup (skipped if 10:30 run is already active)
     - cron: '55 4 * * 1-5'
   workflow_dispatch:
+    inputs:
+      days:
+        description: 'Recent trading days to download from Drive for Ayush app data'
+        required: false
+        default: '5'
+      ui_hours:
+        description: 'Hours to keep UI/tunnels open after capture (0 = auto close)'
+        required: false
+        default: '0'
+      use_drive_data:
+        description: 'Download recent Drive days into Ayush app (live index/floorsheet is always synced)'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   actions: read
@@ -45,7 +59,7 @@ jobs:
         if: steps.guard.outputs.skip != 'true'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq rclone sqlite3 curl
+          sudo apt-get install -y -qq rclone sqlite3 curl unzip
 
       - name: Configure rclone from GitHub Secret
         if: steps.guard.outputs.skip != 'true'
@@ -60,18 +74,154 @@ jobs:
           chmod 600 /tmp/rclone.conf
           rclone --config /tmp/rclone.conf lsd gdrive: >/dev/null
 
+      - name: Start Ayush app (NEPSE Insights) + Cloudflare tunnel
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          DAYS: ${{ github.event.inputs.days || '5' }}
+          USE_DRIVE_DATA: ${{ github.event.inputs.use_drive_data || 'true' }}
+        run: |
+          set -euo pipefail
+          AYUSH_ROOT=/tmp/ayush_app
+          rm -rf "$AYUSH_ROOT"
+          mkdir -p "$AYUSH_ROOT"
+          echo "Downloading Ayush_app_updated.zip from Google Drive root..."
+          rclone --config /tmp/rclone.conf copyto gdrive:Ayush_app_updated.zip "$AYUSH_ROOT/Ayush_app_updated.zip"
+          unzip -qo "$AYUSH_ROOT/Ayush_app_updated.zip" -d "$AYUSH_ROOT/app"
+          cd "$AYUSH_ROOT/app"
+          TRUTH_ROOT="$AYUSH_ROOT/app/data/nepse_truth"
+          mkdir -p "$TRUTH_ROOT/analysis" "$TRUTH_ROOT/floorsheet" "$TRUTH_ROOT/index_analysis"
+
+          if [ "${USE_DRIVE_DATA}" = "true" ]; then
+            echo "Downloading latest ${DAYS} day(s) from gdrive:Nepse_truth for Ayush..."
+            DATES=$(rclone --config /tmp/rclone.conf lsf -R --files-only gdrive:Nepse_truth/analysis 2>/dev/null \
+              | grep -oE 'day_[0-9]{4}-[0-9]{2}-[0-9]{2}\.sqlite$' \
+              | sed -E 's/^day_(.*)\.sqlite$/\1/' | sort -ru | head -n "${DAYS}" || true)
+            for d in $DATES; do
+              yyyy="${d%%-*}"
+              ym="${d:0:7}"
+              for cat in analysis floorsheet index_analysis; do
+                mkdir -p "$TRUTH_ROOT/$cat/$yyyy/$ym"
+                rclone --config /tmp/rclone.conf copyto \
+                  "gdrive:Nepse_truth/$cat/$yyyy/$ym/day_${d}.sqlite" \
+                  "$TRUTH_ROOT/$cat/$yyyy/$ym/day_${d}.sqlite" 2>/dev/null || true
+              done
+            done
+            echo "Drive days prepared: ${DATES:-none}"
+          else
+            echo "USE_DRIVE_DATA=false: skipping Drive history download."
+          fi
+
+          # Keep Ayush fed with the live index/floorsheet/analysis DBs written by the live run.
+          cat > "$AYUSH_ROOT/sync_live_truth.sh" <<'EOS'
+          #!/usr/bin/env bash
+          DEST="/tmp/ayush_app/app/data/nepse_truth"
+          SRC_ROOT="/tmp/nepse_live_run/app/truth"
+          while true; do
+            for cat in floorsheet index_analysis analysis; do
+              src_dir="$SRC_ROOT/$cat"
+              [ -d "$src_dir" ] || continue
+              while IFS= read -r -d '' f; do
+                base=$(basename "$f" .sqlite)
+                d="${base#day_}"
+                case "$d" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;; *) continue ;; esac
+                yyyy="${d%%-*}"
+                ym="${d:0:7}"
+                dst_dir="$DEST/$cat/$yyyy/$ym"
+                mkdir -p "$dst_dir"
+                dst="$dst_dir/day_${d}.sqlite"
+                tmp="$dst.tmp.$$"
+                if [ -s "$f" ]; then
+                  if sqlite3 "$f" ".timeout 3000" ".backup '$tmp'" >/dev/null 2>&1 && [ -s "$tmp" ]; then
+                    mv -f "$tmp" "$dst"
+                  else
+                    rm -f "$tmp"
+                  fi
+                fi
+              done < <(find "$src_dir" -maxdepth 2 -name 'day_*.sqlite' -print0 2>/dev/null)
+            done
+            sleep 20
+          done
+          EOS
+          chmod +x "$AYUSH_ROOT/sync_live_truth.sh"
+          nohup "$AYUSH_ROOT/sync_live_truth.sh" > "$AYUSH_ROOT/sync.log" 2>&1 &
+          echo $! > "$AYUSH_ROOT/sync.pid"
+
+          echo "Starting Ayush app on 0.0.0.0:8790..."
+          env HOST=0.0.0.0 PORT=8790 \
+            NEPSE_DB_PATH=data/nepse.db \
+            NEPSE_TRUTH_DIR=data/nepse_truth \
+            NEPSE_TRUTH_REMOTE= \
+            NEPSE_TRUTH_RCLONE=rclone \
+            NEPSE_TRUTH_ONLY=on \
+            ONLINE=on \
+            BROKER_EMBEDDED=off \
+            FLOORSHEET_DIR= \
+            NEPSE_TRUTH_SYNC_INTERVAL=60s \
+            RCLONE_CONFIG=/tmp/rclone.conf \
+            nohup ./bin/nepseinsights > "$AYUSH_ROOT/server.log" 2>&1 &
+          echo $! > "$AYUSH_ROOT/app.pid"
+
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8790/healthz >/dev/null 2>&1; then
+              echo "Ayush app healthy on 127.0.0.1:8790"
+              break
+            fi
+            sleep 1
+          done
+          if ! curl -fsS http://127.0.0.1:8790/healthz >/dev/null 2>&1; then
+            echo "ERROR: Ayush app failed to start"
+            tail -n 40 "$AYUSH_ROOT/server.log"
+            exit 1
+          fi
+
+          if [ ! -x /tmp/cloudflared ]; then
+            curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
+            chmod +x /tmp/cloudflared
+          fi
+          AYUSH_URL=""
+          for attempt in 1 2 3 4; do
+            /tmp/cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8790 > "$AYUSH_ROOT/cloudflared.log" 2>&1 &
+            CF_PID=$!
+            for i in $(seq 1 90); do
+              AYUSH_URL=$(grep -aoE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$AYUSH_ROOT/cloudflared.log" | head -n 1 || true)
+              [ -n "$AYUSH_URL" ] && break
+              kill -0 "$CF_PID" 2>/dev/null || break
+              sleep 1
+            done
+            if [ -n "$AYUSH_URL" ]; then
+              for i in $(seq 1 12); do
+                if curl -fsS -m 10 "$AYUSH_URL/healthz" >/dev/null 2>&1; then
+                  break
+                fi
+                sleep 1
+              done
+              break
+            fi
+            kill "$CF_PID" 2>/dev/null || true
+            sleep 3
+          done
+          if [ -z "$AYUSH_URL" ]; then
+            echo "ERROR: Ayush Cloudflare tunnel failed"
+            tail -n 40 "$AYUSH_ROOT/cloudflared.log"
+            exit 1
+          fi
+          echo "$AYUSH_URL" > "$AYUSH_ROOT/ayush_url.txt"
+          rclone --config /tmp/rclone.conf copyto "$AYUSH_ROOT/ayush_url.txt" gdrive:Nepse_truth/ayush_live_url.txt
+          echo "Ayush app live link uploaded to gdrive:Nepse_truth/ayush_live_url.txt"
+
       - name: Run NEPSE Live Capture + Market Depth Memory + Drive Upload
         if: steps.guard.outputs.skip != 'true'
         env:
           NEPSE_RCLONE_CONF_PATH: /tmp/rclone.conf
           RCLONE_CONFIG: /tmp/rclone.conf
+          UI_HOURS: ${{ github.event.inputs.ui_hours || '0' }}
         run: |
           set -o pipefail
           # --ui-hours 0: close automatically as soon as capture, Drive upload, and rollover finish.
           python3 -u run_nepse.py \
             --runner-dir "$GITHUB_WORKSPACE" \
             --rclone-conf /tmp/rclone.conf \
-            --ui-hours 0 2>&1 \
+            --ui-hours "$UI_HOURS" 2>&1 \
             | sed -u -E 's|https://[a-zA-Z0-9.-]+\.trycloudflare\.com|https://[REDACTED].trycloudflare.com|g'
 
       - name: Remove rclone config

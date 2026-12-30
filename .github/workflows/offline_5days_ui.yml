@@ -35,7 +35,7 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq rclone sqlite3 curl
+          sudo apt-get install -y -qq rclone sqlite3 curl unzip
 
       - name: Configure rclone from GitHub Secret
         env:
@@ -48,6 +48,100 @@ jobs:
           printf '%s' "$RCLONE_CONF_B64" | base64 -d > /tmp/rclone.conf
           chmod 600 /tmp/rclone.conf
           rclone --config /tmp/rclone.conf lsd gdrive: >/dev/null
+
+      - name: Start Ayush app (NEPSE Insights) + Cloudflare tunnel
+        env:
+          DAYS: ${{ github.event.inputs.days || '5' }}
+        run: |
+          set -euo pipefail
+          AYUSH_ROOT=/tmp/ayush_app
+          rm -rf "$AYUSH_ROOT"
+          mkdir -p "$AYUSH_ROOT"
+          echo "Downloading Ayush_app_updated.zip from Google Drive root..."
+          rclone --config /tmp/rclone.conf copyto gdrive:Ayush_app_updated.zip "$AYUSH_ROOT/Ayush_app_updated.zip"
+          unzip -qo "$AYUSH_ROOT/Ayush_app_updated.zip" -d "$AYUSH_ROOT/app"
+          cd "$AYUSH_ROOT/app"
+          TRUTH_ROOT="$AYUSH_ROOT/app/data/nepse_truth"
+          mkdir -p "$TRUTH_ROOT/analysis" "$TRUTH_ROOT/floorsheet" "$TRUTH_ROOT/index_analysis"
+
+          echo "Downloading latest ${DAYS} day(s) from gdrive:Nepse_truth for Ayush..."
+          DATES=$(rclone --config /tmp/rclone.conf lsf -R --files-only gdrive:Nepse_truth/analysis 2>/dev/null \
+            | grep -oE 'day_[0-9]{4}-[0-9]{2}-[0-9]{2}\.sqlite$' \
+            | sed -E 's/^day_(.*)\.sqlite$/\1/' | sort -ru | head -n "${DAYS}" || true)
+          for d in $DATES; do
+            yyyy="${d%%-*}"
+            ym="${d:0:7}"
+            for cat in analysis floorsheet index_analysis; do
+              mkdir -p "$TRUTH_ROOT/$cat/$yyyy/$ym"
+              rclone --config /tmp/rclone.conf copyto \
+                "gdrive:Nepse_truth/$cat/$yyyy/$ym/day_${d}.sqlite" \
+                "$TRUTH_ROOT/$cat/$yyyy/$ym/day_${d}.sqlite" 2>/dev/null || true
+            done
+          done
+          echo "Drive days prepared: ${DATES:-none}"
+
+          echo "Starting Ayush app on 0.0.0.0:8790..."
+          env HOST=0.0.0.0 PORT=8790 \
+            NEPSE_DB_PATH=data/nepse.db \
+            NEPSE_TRUTH_DIR=data/nepse_truth \
+            NEPSE_TRUTH_REMOTE= \
+            NEPSE_TRUTH_RCLONE=rclone \
+            NEPSE_TRUTH_ONLY=on \
+            ONLINE=on \
+            BROKER_EMBEDDED=off \
+            FLOORSHEET_DIR= \
+            NEPSE_TRUTH_SYNC_INTERVAL=5m \
+            RCLONE_CONFIG=/tmp/rclone.conf \
+            nohup ./bin/nepseinsights > "$AYUSH_ROOT/server.log" 2>&1 &
+          echo $! > "$AYUSH_ROOT/app.pid"
+
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8790/healthz >/dev/null 2>&1; then
+              echo "Ayush app healthy on 127.0.0.1:8790"
+              break
+            fi
+            sleep 1
+          done
+          if ! curl -fsS http://127.0.0.1:8790/healthz >/dev/null 2>&1; then
+            echo "ERROR: Ayush app failed to start"
+            tail -n 40 "$AYUSH_ROOT/server.log"
+            exit 1
+          fi
+
+          if [ ! -x /tmp/cloudflared ]; then
+            curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
+            chmod +x /tmp/cloudflared
+          fi
+          AYUSH_URL=""
+          for attempt in 1 2 3 4; do
+            /tmp/cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8790 > "$AYUSH_ROOT/cloudflared.log" 2>&1 &
+            CF_PID=$!
+            for i in $(seq 1 90); do
+              AYUSH_URL=$(grep -aoE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$AYUSH_ROOT/cloudflared.log" | head -n 1 || true)
+              [ -n "$AYUSH_URL" ] && break
+              kill -0 "$CF_PID" 2>/dev/null || break
+              sleep 1
+            done
+            if [ -n "$AYUSH_URL" ]; then
+              for i in $(seq 1 12); do
+                if curl -fsS -m 10 "$AYUSH_URL/healthz" >/dev/null 2>&1; then
+                  break
+                fi
+                sleep 1
+              done
+              break
+            fi
+            kill "$CF_PID" 2>/dev/null || true
+            sleep 3
+          done
+          if [ -z "$AYUSH_URL" ]; then
+            echo "ERROR: Ayush Cloudflare tunnel failed"
+            tail -n 40 "$AYUSH_ROOT/cloudflared.log"
+            exit 1
+          fi
+          echo "$AYUSH_URL" > "$AYUSH_ROOT/ayush_url.txt"
+          rclone --config /tmp/rclone.conf copyto "$AYUSH_ROOT/ayush_url.txt" gdrive:Nepse_truth/ayush_offline_url.txt
+          echo "Ayush app offline link uploaded to gdrive:Nepse_truth/ayush_offline_url.txt"
 
       - name: Run Offline Replay + Market Depth + Dual Tunnels (No TMS)
         env:
