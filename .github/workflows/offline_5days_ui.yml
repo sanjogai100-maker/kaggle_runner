@@ -49,7 +49,7 @@ jobs:
           chmod 600 /tmp/rclone.conf
           rclone --config /tmp/rclone.conf lsd gdrive: >/dev/null
 
-      - name: Start Ayush app (NEPSE Insights) + localhost.run tunnel
+      - name: Start Ayush app (NEPSE Insights) + tunnel (Cloudflare first, localhost.run fallback)
         run: |
           set -euo pipefail
           AYUSH_ROOT=/tmp/ayush_app
@@ -97,9 +97,68 @@ jobs:
             exit 1
           fi
 
-          AYUSH_URL=""
-          SSH_PID=""
-          for attempt in 1 2 3 4; do
+          rm -f "$AYUSH_ROOT/ayush_url.txt"
+          cat > "$AYUSH_ROOT/tunnel_supervisor.sh" <<'EOS'
+          #!/usr/bin/env bash
+          set -u
+          AYUSH_ROOT="/tmp/ayush_app"
+          URL_FILE="$AYUSH_ROOT/ayush_url.txt"
+          REMOTE_FILE="${AYUSH_TUNNEL_REMOTE_FILE:?remote file required}"
+          PORT=8790
+          RCLONE_CONF="/tmp/rclone.conf"
+          TUNNEL_URL=""
+          TUNNEL_PROVIDER=""
+          TUNNEL_PID=""
+
+          log() { echo "[ayush-tunnel] $*"; }
+
+          verify_url() {
+            local url="$1"
+            for i in $(seq 1 5); do
+              if curl -fsS -m 8 "$url/healthz" >/dev/null 2>&1; then
+                return 0
+              fi
+              sleep 2
+            done
+            return 1
+          }
+
+          stop_tunnel() {
+            if [ -n "$TUNNEL_PID" ] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
+              kill "$TUNNEL_PID" 2>/dev/null || true
+              wait "$TUNNEL_PID" 2>/dev/null || true
+            fi
+            TUNNEL_PID=""
+          }
+
+          try_cloudflare() {
+            local attempt="$1" log_file="$AYUSH_ROOT/cloudflared.log" url=""
+            if [ ! -x /tmp/cloudflared ]; then
+              log "cloudflared binary missing; skipping Cloudflare"
+              return 1
+            fi
+            /tmp/cloudflared tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$PORT" > "$log_file" 2>&1 &
+            TUNNEL_PID=$!
+            for i in $(seq 1 45); do
+              url=$(grep -aoE 'https://[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*\.trycloudflare\.com' "$log_file" | head -n 1 || true)
+              [ -n "$url" ] && break
+              kill -0 "$TUNNEL_PID" 2>/dev/null || break
+              sleep 1
+            done
+            if [ -n "$url" ] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
+              if verify_url "$url"; then
+                TUNNEL_URL="$url"
+                TUNNEL_PROVIDER="cloudflare"
+                return 0
+              fi
+            fi
+            log "Cloudflare attempt $attempt/3 failed"
+            stop_tunnel
+            return 1
+          }
+
+          try_localhost_run() {
+            local attempt="$1" log_file="$AYUSH_ROOT/ssh_tunnel.log" url=""
             ssh -o StrictHostKeyChecking=no \
                 -o UserKnownHostsFile=/dev/null \
                 -o ServerAliveInterval=30 \
@@ -107,82 +166,81 @@ jobs:
                 -o ExitOnForwardFailure=yes \
                 -o BatchMode=yes \
                 -T \
-                -R 80:127.0.0.1:8790 nokey@localhost.run \
-                > "$AYUSH_ROOT/tunnel.log" 2>&1 &
-            SSH_PID=$!
-            CANDIDATE=""
-            for i in $(seq 1 90); do
-              CANDIDATE=$(grep -aoE 'https://[a-zA-Z0-9-]+\.([a-zA-Z0-9-]+\.)*(lhr\.life|localhost\.run)' "$AYUSH_ROOT/tunnel.log" \
+                -R "80:127.0.0.1:$PORT" nokey@localhost.run \
+                > "$log_file" 2>&1 &
+            TUNNEL_PID=$!
+            for i in $(seq 1 45); do
+              url=$(grep -aoE 'https://[a-zA-Z0-9-]+\.([a-zA-Z0-9-]+\.)*(lhr\.life|localhost\.run)' "$log_file" \
                 | grep -vE 'https://(admin|www|docs)\.' | head -n 1 || true)
-              [ -n "$CANDIDATE" ] && break
-              kill -0 "$SSH_PID" 2>/dev/null || break
+              [ -n "$url" ] && break
+              kill -0 "$TUNNEL_PID" 2>/dev/null || break
               sleep 1
             done
-            if [ -n "$CANDIDATE" ]; then
-              for i in $(seq 1 15); do
-                if curl -fsS -m 15 "$CANDIDATE/healthz" >/dev/null 2>&1; then
-                  AYUSH_URL="$CANDIDATE"
-                  break
-                fi
-                kill -0 "$SSH_PID" 2>/dev/null || break
+            if [ -n "$url" ] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
+              if verify_url "$url"; then
+                TUNNEL_URL="$url"
+                TUNNEL_PROVIDER="localhost.run"
+                return 0
+              fi
+            fi
+            log "localhost.run attempt $attempt/4 failed"
+            stop_tunnel
+            return 1
+          }
+
+          publish_url() {
+            echo "$1" > "$URL_FILE"
+            rclone --config "$RCLONE_CONF" copyto "$URL_FILE" "$REMOTE_FILE" || true
+          }
+
+          while true; do
+            TUNNEL_URL=""
+            TUNNEL_PROVIDER=""
+            TUNNEL_PID=""
+            for attempt in 1 2 3; do
+              try_cloudflare "$attempt" && break
+              sleep 2
+            done
+            if [ -z "$TUNNEL_URL" ]; then
+              log "Cloudflare failed after 3 attempts; falling back to localhost.run"
+              for attempt in 1 2 3 4; do
+                try_localhost_run "$attempt" && break
                 sleep 2
               done
             fi
-            if [ -n "$AYUSH_URL" ]; then
-              break
+            if [ -n "$TUNNEL_URL" ]; then
+              log "Tunnel active via $TUNNEL_PROVIDER: $TUNNEL_URL"
+              publish_url "$TUNNEL_URL"
+              while kill -0 "$TUNNEL_PID" 2>/dev/null; do
+                sleep 15
+              done
+              log "Tunnel ($TUNNEL_PROVIDER) dropped; reconnecting..."
+            else
+              log "All tunnel attempts failed; retrying in 10s..."
             fi
-            kill "$SSH_PID" 2>/dev/null || true
-            sleep 3
-          done
-          if [ -z "$AYUSH_URL" ]; then
-            echo "ERROR: Ayush localhost.run SSH tunnel failed"
-            tail -n 40 "$AYUSH_ROOT/tunnel.log"
-            exit 1
-          fi
-          echo "$AYUSH_URL" > "$AYUSH_ROOT/ayush_url.txt"
-          rclone --config /tmp/rclone.conf copyto "$AYUSH_ROOT/ayush_url.txt" gdrive:Nepse_truth/ayush_offline_url.txt
-
-          # Auto-reconnect if the free SSH tunnel drops during the run.
-          cat > "$AYUSH_ROOT/watch_tunnel.sh" <<'EOS'
-          #!/usr/bin/env bash
-          SSH_PID="$1"
-          REMOTE_FILE="$2"
-          URL_FILE="/tmp/ayush_app/ayush_url.txt"
-          LOG_FILE="/tmp/ayush_app/tunnel.log"
-          while true; do
-            sleep 30
-            if kill -0 "$SSH_PID" 2>/dev/null; then
-              continue
-            fi
-            echo "Ayush SSH tunnel dropped; reconnecting..."
-            ssh -o StrictHostKeyChecking=no \
-                -o UserKnownHostsFile=/dev/null \
-                -o ServerAliveInterval=30 \
-                -o ServerAliveCountMax=6 \
-                -o ExitOnForwardFailure=yes \
-                -o BatchMode=yes \
-                -T \
-                -R 80:127.0.0.1:8790 nokey@localhost.run \
-                > "$LOG_FILE" 2>&1 &
-            SSH_PID=$!
-            NEW_URL=""
-            for i in $(seq 1 90); do
-              NEW_URL=$(grep -aoE 'https://[a-zA-Z0-9-]+\.([a-zA-Z0-9-]+\.)*(lhr\.life|localhost\.run)' "$LOG_FILE" \
-                | grep -vE 'https://(admin|www|docs)\.' | head -n 1 || true)
-              [ -n "$NEW_URL" ] && break
-              kill -0 "$SSH_PID" 2>/dev/null || break
-              sleep 1
-            done
-            if [ -n "$NEW_URL" ]; then
-              echo "$NEW_URL" > "$URL_FILE"
-              rclone --config /tmp/rclone.conf copyto "$URL_FILE" "$REMOTE_FILE" || true
-              echo "Ayush SSH tunnel reconnected: $NEW_URL"
-            fi
+            sleep 10
           done
           EOS
-          chmod +x "$AYUSH_ROOT/watch_tunnel.sh"
-          nohup "$AYUSH_ROOT/watch_tunnel.sh" "$SSH_PID" "gdrive:Nepse_truth/ayush_offline_url.txt" > "$AYUSH_ROOT/watch.log" 2>&1 &
-          echo "Ayush offline link uploaded to gdrive:Nepse_truth/ayush_offline_url.txt"
+          chmod +x "$AYUSH_ROOT/tunnel_supervisor.sh"
+          if [ ! -x /tmp/cloudflared ]; then
+            curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared || rm -f /tmp/cloudflared
+            if [ -f /tmp/cloudflared ]; then chmod +x /tmp/cloudflared; fi
+          fi
+          AYUSH_TUNNEL_REMOTE_FILE="gdrive:Nepse_truth/ayush_offline_url.txt" nohup "$AYUSH_ROOT/tunnel_supervisor.sh" > "$AYUSH_ROOT/watch.log" 2>&1 &
+          AYUSH_URL=""
+          for i in $(seq 1 360); do
+            if [ -f "$AYUSH_ROOT/ayush_url.txt" ]; then
+              AYUSH_URL=$(head -n 1 "$AYUSH_ROOT/ayush_url.txt" | tr -d '[:space:]')
+              [ -n "$AYUSH_URL" ] && break
+            fi
+            sleep 1
+          done
+          if [ -z "$AYUSH_URL" ] || ! curl -fsS -m 15 "$AYUSH_URL/healthz" >/dev/null 2>&1; then
+            echo "ERROR: Ayush tunnel failed (Cloudflare 3 retries + localhost.run fallback)"
+            tail -n 60 "$AYUSH_ROOT/watch.log"
+            exit 1
+          fi
+          echo "Ayush offline link ready (tunnel active)"
 
       - name: Run Offline Replay + Market Depth + Dual Tunnels (No TMS)
         env:
@@ -205,7 +263,7 @@ jobs:
             --rclone-conf /tmp/rclone.conf \
             --days "$DAYS" \
             --ui-hours "$UI_HOURS" 2>&1 \
-            | sed -u -E 's|https://[a-zA-Z0-9.-]+\.(trycloudflare\.com|lhr\.life|localhost\.run)|https://[REDACTED]|g'
+            | sed -u -E 's#https://[a-zA-Z0-9.-]+\.(trycloudflare\.com|lhr\.life|localhost\.run)#https://[REDACTED]#g'
 
       - name: Remove rclone config
         if: always()
