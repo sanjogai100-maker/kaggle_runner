@@ -8,19 +8,10 @@ on:
     - cron: '55 4 * * 1-5'
   workflow_dispatch:
     inputs:
-      days:
-        description: 'Recent trading days to download from Drive for Ayush app data'
-        required: false
-        default: '5'
       ui_hours:
         description: 'Hours to keep UI/tunnels open after capture (0 = auto close)'
         required: false
         default: '0'
-      use_drive_data:
-        description: 'Download recent Drive days into Ayush app (live index/floorsheet is always synced)'
-        required: false
-        default: true
-        type: boolean
 
 permissions:
   actions: read
@@ -76,9 +67,6 @@ jobs:
 
       - name: Start Ayush app (NEPSE Insights) + Cloudflare tunnel
         if: steps.guard.outputs.skip != 'true'
-        env:
-          DAYS: ${{ github.event.inputs.days || '5' }}
-          USE_DRIVE_DATA: ${{ github.event.inputs.use_drive_data || 'true' }}
         run: |
           set -euo pipefail
           AYUSH_ROOT=/tmp/ayush_app
@@ -91,31 +79,21 @@ jobs:
           TRUTH_ROOT="$AYUSH_ROOT/app/data/nepse_truth"
           mkdir -p "$TRUTH_ROOT/analysis" "$TRUTH_ROOT/floorsheet" "$TRUTH_ROOT/index_analysis"
 
-          if [ "${USE_DRIVE_DATA}" = "true" ]; then
-            echo "Downloading latest ${DAYS} day(s) from gdrive:Nepse_truth for Ayush..."
-            DATES=$(rclone --config /tmp/rclone.conf lsf -R --files-only gdrive:Nepse_truth/analysis 2>/dev/null \
-              | grep -oE 'day_[0-9]{4}-[0-9]{2}-[0-9]{2}\.sqlite$' \
-              | sed -E 's/^day_(.*)\.sqlite$/\1/' | sort -ru | head -n "${DAYS}" || true)
-            for d in $DATES; do
-              yyyy="${d%%-*}"
-              ym="${d:0:7}"
-              for cat in analysis floorsheet index_analysis; do
-                mkdir -p "$TRUTH_ROOT/$cat/$yyyy/$ym"
-                rclone --config /tmp/rclone.conf copyto \
-                  "gdrive:Nepse_truth/$cat/$yyyy/$ym/day_${d}.sqlite" \
-                  "$TRUTH_ROOT/$cat/$yyyy/$ym/day_${d}.sqlite" 2>/dev/null || true
-              done
-            done
-            echo "Drive days prepared: ${DATES:-none}"
-          else
-            echo "USE_DRIVE_DATA=false: skipping Drive history download."
-          fi
+          echo "Syncing all available Nepse_truth days (new + missing dates) from Google Drive..."
+          for cat in floorsheet index_analysis analysis; do
+            rclone --config /tmp/rclone.conf sync --fast-list --transfers 4 --checkers 8 --stats 0 \
+              --include 'day_*.sqlite' "gdrive:Nepse_truth/$cat" "$TRUTH_ROOT/$cat"
+          done
+          echo "Initial Nepse_truth sync complete."
 
-          # Keep Ayush fed with the live index/floorsheet/analysis DBs written by the live run.
+          # Keep Ayush fed with the live index/floorsheet/analysis DBs written by the live run,
+          # and periodically pull any new/missing dates from Drive (no fixed day limit).
           cat > "$AYUSH_ROOT/sync_live_truth.sh" <<'EOS'
           #!/usr/bin/env bash
           DEST="/tmp/ayush_app/app/data/nepse_truth"
           SRC_ROOT="/tmp/nepse_live_run/app/truth"
+          RCLONE="rclone --config /tmp/rclone.conf"
+          tick=0
           while true; do
             for cat in floorsheet index_analysis analysis; do
               src_dir="$SRC_ROOT/$cat"
@@ -139,6 +117,13 @@ jobs:
                 fi
               done < <(find "$src_dir" -maxdepth 2 -name 'day_*.sqlite' -print0 2>/dev/null)
             done
+            tick=$((tick + 1))
+            if [ $((tick % 6)) -eq 0 ]; then
+              for cat in floorsheet index_analysis analysis; do
+                $RCLONE copy --update --fast-list --transfers 4 --checkers 8 --stats 0 \
+                  --include 'day_*.sqlite' "gdrive:Nepse_truth/$cat" "$DEST/$cat" || true
+              done
+            fi
             sleep 20
           done
           EOS
