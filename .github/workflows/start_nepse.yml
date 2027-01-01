@@ -1,17 +1,17 @@
 name: Run NEPSE Directly on GitHub (Google Drive)
 
 on:
-  schedule:
-    # 04:45 UTC = 10:30 AM NPT (Monday–Friday)
-    - cron: '45 4 * * 1-5'
-    # 04:55 UTC = 10:40 AM NPT backup (skipped if 10:30 run is already active)
-    - cron: '55 4 * * 1-5'
   workflow_dispatch:
     inputs:
       ui_hours:
         description: 'Hours to keep UI/tunnels open after capture (0 = auto close)'
         required: false
         default: '0'
+      force:
+        description: 'Bypass market-window and duplicate-day guards (deliberate testing/recovery only)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   actions: read
@@ -65,12 +65,55 @@ jobs:
           chmod 600 /tmp/rclone.conf
           rclone --config /tmp/rclone.conf lsd gdrive: >/dev/null
 
-      - name: Run NEPSE Live Capture + Market Depth Memory + Drive Upload
+      - name: Preflight - market window and duplicate-day guard
+        id: preflight
         if: steps.guard.outputs.skip != 'true'
+        env:
+          FORCE: ${{ github.event.inputs.force || 'false' }}
+        run: |
+          if [ "${FORCE,,}" = "true" ]; then
+            echo "FORCE=true: bypassing market-window and duplicate-day guards."
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          read -r npt_date npt_hms npt_dow < <(TZ=Asia/Kathmandu date '+%F %T %u')
+          echo "Now in Nepal: ${npt_date} ${npt_hms} NPT (weekday ${npt_dow})"
+
+          if [ "$npt_dow" -gt 5 ]; then
+            echo "SKIP: weekend in Nepal. No live capture started."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "$npt_hms" < "09:45:00" || "$npt_hms" > "10:50:00" ]]; then
+            echo "SKIP: outside the safe launch window (09:45-10:50 NPT)."
+            echo "A live run must start before the market opens; a late start after close"
+            echo "would overwrite good Drive data with after-close placeholder snapshots."
+            echo "Use the force input only if you deliberately want to bypass this guard."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          analysis_remote="gdrive:Nepse_truth/analysis/${npt_date:0:4}/${npt_date:0:7}/day_${npt_date}.sqlite"
+          existing_size=$(rclone --config /tmp/rclone.conf lsl "$analysis_remote" 2>/dev/null | awk 'NR==1 {print $1}')
+          if [ -n "$existing_size" ] && [ "$existing_size" -gt 10000000 ]; then
+            echo "SKIP: today's finalized analysis already exists on Drive (${analysis_remote}, ${existing_size} bytes)."
+            echo "This prevents a second run from overwriting a completed trading day."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Preflight OK: starting live capture for ${npt_date}."
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Run NEPSE Live Capture + Market Depth Memory + Drive Upload
+        if: steps.guard.outputs.skip != 'true' && steps.preflight.outputs.skip != 'true'
         env:
           NEPSE_RCLONE_CONF_PATH: /tmp/rclone.conf
           RCLONE_CONFIG: /tmp/rclone.conf
           UI_HOURS: ${{ github.event.inputs.ui_hours || '0' }}
+          FORCE: ${{ github.event.inputs.force || 'false' }}
         run: |
           set -euo pipefail
           RUNNER_DIR=/tmp/nepse_runner
@@ -80,12 +123,17 @@ jobs:
           rclone --config /tmp/rclone.conf copyto gdrive:Live_market_runner/run_nepse.py "$RUNNER_DIR/run_nepse.py"
           rclone --config /tmp/rclone.conf copyto gdrive:Live_market_runner/app_v3.pkg "$RUNNER_DIR/app_v3.pkg"
           rclone --config /tmp/rclone.conf copyto gdrive:Live_market_runner/market_depth_live.pkg "$RUNNER_DIR/market_depth_live.pkg"
+          FORCE_FLAG=()
+          if [ "${FORCE,,}" = "true" ]; then
+            FORCE_FLAG=(--force)
+          fi
           set -o pipefail
           # --ui-hours 0: close automatically as soon as capture, Drive upload, and rollover finish.
           python3 -u "$RUNNER_DIR/run_nepse.py" \
             --runner-dir "$RUNNER_DIR" \
             --rclone-conf /tmp/rclone.conf \
-            --ui-hours "$UI_HOURS" 2>&1 \
+            --ui-hours "$UI_HOURS" \
+            "${FORCE_FLAG[@]}" 2>&1 \
             | sed -u -E 's#https://[a-zA-Z0-9.-]+\.(trycloudflare\.com|lhr\.life|localhost\.run)#https://[REDACTED]#g'
 
       - name: Remove rclone config
